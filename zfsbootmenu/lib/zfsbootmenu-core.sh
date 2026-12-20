@@ -345,13 +345,42 @@ mount_zfs() {
   return ${ret}
 }
 
+# arg1: path to a kernel
+# prints: path to a temporary file holding the decompressed kernel
+# returns: 0 on success, 1 if the kernel is not a zstd/xz EFI zboot image or decompression fails
+
+unpack_zboot() {
+  local magic offset size comp decomp unpacked
+
+  # Header, in 32-bit words: "MZ", "zimg", payload offset, payload size, 0, 0, compression type
+  read -r -d '' _ magic offset size _ _ comp <<<"$( od -A n -t x4 -N 28 "${1}" )"
+  [ "${magic}" = "676d697a" ] || return 1
+
+  case "${comp}" in
+    6474737a) decomp="zstd" ;; # "zstd", "zstd22"
+    656b7a78) decomp="xz" ;;   # "xzkern"
+    *) return 1 ;;
+  esac
+
+  unpacked="$( mktemp )" || return 1
+
+  if ! tail -c "+$(( 16#${offset} + 1 ))" "${1}" | head -c "$(( 16#${size} ))" | "${decomp}" -dc > "${unpacked}" ; then
+    zwarn "unable to decompress ${1} with ${decomp}"
+    rm -f "${unpacked}"
+    return 1
+  fi
+
+  zdebug "decompressed ${1} to ${unpacked} with ${decomp}"
+  echo "${unpacked}"
+}
+
 # arg1: bootfs kernel initramfs
 # prints: nothing
 # returns: 1 on error, otherwise does not return
 
 kexec_kernel() {
   local selected fs kernel initramfs output hook_envs
-  local dtb_prop dtb_try dtb_file kver try load_success
+  local dtb_prop dtb_try dtb_file kver try load_success unpacked
 
   selected="${1}"
   if [ -z "${selected}" ]; then
@@ -420,11 +449,14 @@ kexec_kernel() {
     zdebug "no devicetree property set"
   fi
 
+  # Not every kexec can load zstd or xz EFI zboot kernels
+  unpacked="$( unpack_zboot "${mnt}${kernel}" )"
+
   load_success=
 
   # shellcheck disable=SC2034
   for try in 1 2 ; do
-    if output="$( kexec -a -l "${mnt}${kernel}" \
+    if output="$( kexec -a -l "${unpacked:-${mnt}${kernel}}" \
           --initrd="${mnt}${initramfs}" \
           ${dtb_file:+--dtb="${dtb_file}"} \
           --command-line="${root_prefix}${fs} \
@@ -434,6 +466,8 @@ kexec_kernel() {
       break
     fi
   done
+
+  [ -n "${unpacked}" ] && rm -f "${unpacked}"
 
   if [ -z "${load_success}" ]; then
     zerror "unable to load ${mnt}${kernel} and ${mnt}${initramfs} into memory"

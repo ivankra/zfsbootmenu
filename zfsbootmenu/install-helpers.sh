@@ -44,6 +44,8 @@ zfsbootmenu_optional_binaries=(
   "mbuffer"
   "column"
   "less"
+  "zstd"
+  "xz"
 )
 
 # shellcheck disable=SC2034
